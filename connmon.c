@@ -40,6 +40,7 @@
 #define CLOUDFLARE_CHECK_PERIOD_DEFAULT   0
 #define UPNP_CHECK_PERIOD_DEFAULT         0
 #define CONNECTIVITY_CHECK_PERIOD_DEFAULT 60
+#define PROVIDER_CHECK_PERIOD_DEFAULT     0
 #define HEARTBEAT_PERIOD_DEFAULT          60
 
 #define MQTT_SERVER_DEFAULT               ""
@@ -49,6 +50,9 @@
 #define MAX_UPNP_MAPPINGS                 10
 
 #define IP_ADDRESS_URL                    "https://api.ipify.org"
+
+#define PROVIDER_URL_DEFAULT              "https://stat.ripe.net/data/prefix-overview/data.json?sourceapp=connmon&resource=" // + the address
+#define PROVIDER_RESPONSE_MAX             16384
 
 #define PERFORMANCE_URL_DEFAULT           "https://speed.cloudflare.com"
 #define PERFORMANCE_DURATION_DEFAULT      10 // s, each way
@@ -103,6 +107,9 @@ const struct option config_options[] = {
     { "connectivity-check-period", required_argument, 0, 0 },
     { "connectivity-verbose", required_argument, 0, 0 },
     { "connectivity-url", required_argument, 0, 0 },
+    { "provider-check-period", required_argument, 0, 0 },
+    { "provider-verbose", required_argument, 0, 0 },
+    { "provider-url", required_argument, 0, 0 },
     { "performance-check-times", required_argument, 0, 0 },
     { "performance-verbose", required_argument, 0, 0 },
     { "performance-url", required_argument, 0, 0 },
@@ -148,6 +155,12 @@ typedef struct {
 } connectivity_config_t;
 
 typedef struct {
+    const char *url; // the address is added to it
+    bool enabled;
+    bool verbose;
+} provider_config_t;
+
+typedef struct {
     const char *url;
     int times[MAX_PERFORMANCE_TIMES]; // minutes past local midnight
     int count;
@@ -166,12 +179,14 @@ typedef struct {
     int cloudflare_check_period;
     int upnp_check_period;
     int connectivity_check_period;
+    int provider_check_period;
     int heartbeat_period;
 } timing_config_t;
 
 cloudflare_config_t cloudflare_config;
 upnp_config_t upnp_config;
 connectivity_config_t connectivity_config;
+provider_config_t provider_config;
 performance_config_t performance_config;
 heartbeat_config_t heartbeat_config;
 timing_config_t timing_config;
@@ -231,7 +246,30 @@ static const char *cloudflare_error(json_object *response) {
     return "no result, and no error given";
 }
 
-static bool cloudflare_update(char *status_message, size_t status_size) {
+// Cloudflare's "2026-03-14T09:12:33.123456Z" -> unix s; 0 if it isn't one
+static time_t cloudflare_time(json_object *object, const char *key) {
+    json_object *value;
+    struct tm tm = { 0 };
+    if (!json_object_object_get_ex(object, key, &value) || json_object_get_string(value) == NULL || sscanf(json_object_get_string(value), "%d-%d-%dT%d:%d:%d", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour, &tm.tm_min, &tm.tm_sec) != 6)
+        return 0;
+    tm.tm_year -= 1900;
+    tm.tm_mon -= 1;
+    return timegm(&tm);
+}
+
+// the outcome as fields too: dns_name (the record's whole name), public_ip (this host's), dns_ip (where the record points after the
+// check: the old address if an update failed), modified (unix s: when the record last changed, Cloudflare's own time), updated (true:
+// this check changed it); error on a failure
+static bool cloudflare_update_check(char *status_message, size_t status_size, json_object *fields);
+
+static bool cloudflare_update(char *status_message, size_t status_size, json_object *fields) {
+    const bool success = cloudflare_update_check(status_message, status_size, fields);
+    if (!success)
+        json_object_object_add(fields, "error", json_object_new_string(status_message));
+    return success;
+}
+
+static bool cloudflare_update_check(char *status_message, size_t status_size, json_object *fields) {
 
     if (!cloudflare_config.enabled) {
         snprintf(status_message, status_size, "update disabled");
@@ -264,6 +302,7 @@ static bool cloudflare_update(char *status_message, size_t status_size) {
         snprintf(full_dns_name, sizeof(full_dns_name), "%s", zone_name);
     else
         snprintf(full_dns_name, sizeof(full_dns_name), "%s.%s", cloudflare_config.dns_name, zone_name);
+    json_object_object_add(fields, "dns_name", json_object_new_string(full_dns_name));
 
     json_object_put(zone_json);
     free(zone_response);
@@ -281,6 +320,7 @@ static bool cloudflare_update(char *status_message, size_t status_size) {
     }
 
     const char *record_id = NULL, *record_ip = NULL;
+    time_t record_modified = 0;
     json_object *records_result;
     if (!json_object_object_get_ex(records_json, "result", &records_result) || !json_object_is_type(records_result, json_type_array)) {
         snprintf(status_message, status_size, "failed to read DNS records (%s)", cloudflare_error(records_json));
@@ -299,6 +339,7 @@ static bool cloudflare_update(char *status_message, size_t status_size) {
                     record_id = json_object_get_string(id_obj);
                 if (json_object_object_get_ex(record, "content", &content_obj))
                     record_ip = json_object_get_string(content_obj);
+                record_modified = cloudflare_time(record, "modified_on");
                 break;
             }
         }
@@ -310,6 +351,11 @@ static bool cloudflare_update(char *status_message, size_t status_size) {
         return false;
     }
 
+    json_object_object_add(fields, "dns_ip", json_object_new_string(record_ip));
+    if (record_modified > 0)
+        json_object_object_add(fields, "modified", json_object_new_int64(record_modified));
+    json_object_object_add(fields, "updated", json_object_new_boolean(false));
+
     char public_ip[64];
     if (!get_public_ip(public_ip, sizeof(public_ip))) {
         snprintf(status_message, status_size, "failed to get current IP address");
@@ -317,6 +363,7 @@ static bool cloudflare_update(char *status_message, size_t status_size) {
         free(records_response);
         return false;
     }
+    json_object_object_add(fields, "public_ip", json_object_new_string(public_ip));
 
     if (strcmp(public_ip, record_ip) == 0) {
         snprintf(status_message, status_size, "IP valid at %s", public_ip);
@@ -336,22 +383,30 @@ static bool cloudflare_update(char *status_message, size_t status_size) {
     snprintf(endpoint, sizeof(endpoint), "/dns_records/%s", record_id);
 
     bool success = false;
+    time_t update_modified = 0;
     const char *update_data = json_object_to_json_string(update_json);
     char *update_response = cloudflare_api_request(endpoint, "PUT", update_data);
     json_object_put(update_json);
-    json_object_put(records_json);
-    free(records_response);
     if (update_response) {
         json_object *update_result = json_tokener_parse(update_response);
         if (update_result) {
-            json_object *success_obj;
+            json_object *success_obj, *result_obj;
             if (json_object_object_get_ex(update_result, "success", &success_obj))
                 success = json_object_get_boolean(success_obj);
+            if (success && json_object_object_get_ex(update_result, "result", &result_obj))
+                update_modified = cloudflare_time(result_obj, "modified_on");
             json_object_put(update_result);
         }
         free(update_response);
     }
     snprintf(status_message, status_size, "IP update %s from %s to %s", success ? "succeeded" : "failed", record_ip, public_ip);
+    if (success) {
+        json_object_object_add(fields, "dns_ip", json_object_new_string(public_ip));
+        json_object_object_add(fields, "modified", json_object_new_int64(update_modified > 0 ? update_modified : time(NULL)));
+        json_object_object_add(fields, "updated", json_object_new_boolean(true));
+    }
+    json_object_put(records_json); // record_ip is in it
+    free(records_response);
 
     return success;
 }
@@ -482,6 +537,71 @@ static bool check_connectivity(char *status_message, size_t status_size, json_ob
         json_object_object_add(fields, "bytes", json_object_new_int64(result.bytes));
     } else
         json_object_object_add(fields, "error", json_object_new_string(details));
+    return success;
+}
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+// who the internet comes through: this host's public address, its reverse name, and the network that carries it - from RIPEstat's
+// prefix overview (<url><address>: the prefix announced, and its AS's number and holder, "SWIPNET - Tele2 Sverige AB"). As fields:
+// ip, rdns (if it has one), prefix, asn, as_holder; error on a failure
+static bool check_provider_lookup(char *status_message, size_t status_size, json_object *fields) {
+
+    char public_ip[64];
+    struct sockaddr_in address = { .sin_family = AF_INET };
+    if (!get_public_ip(public_ip, sizeof(public_ip)) || inet_pton(AF_INET, public_ip, &address.sin_addr) != 1) {
+        snprintf(status_message, status_size, "failed to get current IP address");
+        return false;
+    }
+    json_object_object_add(fields, "ip", json_object_new_string(public_ip));
+
+    char rdns[NI_MAXHOST] = "";
+    if (getnameinfo((struct sockaddr *)&address, sizeof(address), rdns, sizeof(rdns), NULL, 0, NI_NAMEREQD) == 0)
+        json_object_object_add(fields, "rdns", json_object_new_string(rdns));
+    else
+        rdns[0] = '\0';
+
+    char url[512];
+    snprintf(url, sizeof(url), "%s%s", provider_config.url, public_ip);
+    char *response = malloc(PROVIDER_RESPONSE_MAX);
+    if (response == NULL || !http_get(url, response, PROVIDER_RESPONSE_MAX)) {
+        snprintf(status_message, status_size, "%s: failed to look up its network", public_ip);
+        free(response);
+        return false;
+    }
+    json_object *json = json_tokener_parse(response);
+    free(response);
+    json_object *data, *prefix_obj, *asns, *first, *asn_obj, *holder_obj;
+    if (json == NULL || !json_object_object_get_ex(json, "data", &data)) {
+        snprintf(status_message, status_size, "%s: failed to parse its network", public_ip);
+        json_object_put(json);
+        return false;
+    }
+    const char *prefix = json_object_object_get_ex(data, "resource", &prefix_obj) ? json_object_get_string(prefix_obj) : NULL;
+    if (!json_object_object_get_ex(data, "asns", &asns) || !json_object_is_type(asns, json_type_array) || json_object_array_length(asns) == 0 || (first = json_object_array_get_idx(asns, 0)) == NULL ||
+        !json_object_object_get_ex(first, "asn", &asn_obj)) {
+        snprintf(status_message, status_size, "%s: no network announces it", public_ip);
+        json_object_put(json);
+        return false;
+    }
+    const int64_t asn = json_object_get_int64(asn_obj);
+    const char *holder = json_object_object_get_ex(first, "holder", &holder_obj) ? json_object_get_string(holder_obj) : NULL;
+    if (prefix != NULL && strchr(prefix, '/') != NULL)
+        json_object_object_add(fields, "prefix", json_object_new_string(prefix));
+    json_object_object_add(fields, "asn", json_object_new_int64(asn));
+    if (holder != NULL && holder[0] != '\0')
+        json_object_object_add(fields, "as_holder", json_object_new_string(holder));
+
+    snprintf(status_message, status_size, "%s%s%s%s in %s, AS%lld %s", public_ip, rdns[0] ? " (" : "", rdns, rdns[0] ? ")" : "", prefix != NULL ? prefix : "?", (long long)asn, holder != NULL ? holder : "?");
+    json_object_put(json);
+    return true;
+}
+
+static bool check_provider(char *status_message, size_t status_size, json_object *fields) {
+    const bool success = check_provider_lookup(status_message, status_size, fields);
+    if (!success)
+        json_object_object_add(fields, "error", json_object_new_string(status_message));
     return success;
 }
 
@@ -934,14 +1054,16 @@ void signal_handler(int sig __attribute__((unused))) {
 
 void process_loop(void) {
 
-    time_t last_cloudflare = 0, last_upnp = 0, last_connectivity = 0, last_heartbeat = 0;
+    time_t last_cloudflare = 0, last_upnp = 0, last_connectivity = 0, last_provider = 0, last_heartbeat = 0;
 
     char status_message[512];
 
     while (running) {
 
-        if (running && cloudflare_config.enabled && intervalable(timing_config.cloudflare_check_period, &last_cloudflare, true))
-            publish_status("cloudflare", cloudflare_update(status_message, sizeof(status_message)), status_message, cloudflare_config.verbose, NULL);
+        if (running && cloudflare_config.enabled && intervalable(timing_config.cloudflare_check_period, &last_cloudflare, true)) {
+            json_object *fields = json_object_new_object();
+            publish_status("cloudflare", cloudflare_update(status_message, sizeof(status_message), fields), status_message, cloudflare_config.verbose, fields);
+        }
 
         if (running && upnp_config.enabled && intervalable(timing_config.upnp_check_period, &last_upnp, true))
             publish_status("upnp", upnp_update(status_message, sizeof(status_message)), status_message, upnp_config.verbose, NULL);
@@ -949,6 +1071,11 @@ void process_loop(void) {
         if (running && connectivity_config.enabled && intervalable(timing_config.connectivity_check_period, &last_connectivity, true)) {
             json_object *fields = json_object_new_object();
             publish_status("connectivity", check_connectivity(status_message, sizeof(status_message), fields), status_message, connectivity_config.verbose, fields);
+        }
+
+        if (running && provider_config.enabled && intervalable(timing_config.provider_check_period, &last_provider, true)) {
+            json_object *fields = json_object_new_object();
+            publish_status("provider", check_provider(status_message, sizeof(status_message), fields), status_message, provider_config.verbose, fields);
         }
 
         if (running && performance_config.enabled && performance_due(time(NULL))) {
@@ -1020,6 +1147,7 @@ bool config_load_settings(const int argc, const char *argv[]) {
     timing_config.cloudflare_check_period = config_get_integer("cloudflare-check-period", CLOUDFLARE_CHECK_PERIOD_DEFAULT);
     timing_config.upnp_check_period = config_get_integer("upnp-check-period", UPNP_CHECK_PERIOD_DEFAULT);
     timing_config.connectivity_check_period = config_get_integer("connectivity-check-period", CONNECTIVITY_CHECK_PERIOD_DEFAULT);
+    timing_config.provider_check_period = config_get_integer("provider-check-period", PROVIDER_CHECK_PERIOD_DEFAULT);
     timing_config.heartbeat_period = config_get_integer("heartbeat-period", HEARTBEAT_PERIOD_DEFAULT);
 
     cloudflare_config.dns_name = config_get_string("cloudflare-dns-name", "");
@@ -1043,6 +1171,12 @@ bool config_load_settings(const int argc, const char *argv[]) {
     connectivity_config.verbose = config_get_bool("connectivity-verbose", true);
     if (connectivity_config.enabled)
         printf("connectivity: '%s' (%d, %s)\n", connectivity_config.url, timing_config.connectivity_check_period, connectivity_config.verbose ? "verbose" : "quiet");
+
+    provider_config.url = config_get_string("provider-url", PROVIDER_URL_DEFAULT);
+    provider_config.enabled = timing_config.provider_check_period > 0 && (strlen(provider_config.url) > 0);
+    provider_config.verbose = config_get_bool("provider-verbose", true);
+    if (provider_config.enabled)
+        printf("provider: '%s' (%d, %s)\n", provider_config.url, timing_config.provider_check_period, provider_config.verbose ? "verbose" : "quiet");
 
     performance_config.count = performance_parse_times(config_get_string("performance-check-times", ""), performance_config.times, MAX_PERFORMANCE_TIMES);
     performance_config.url = config_get_string("performance-url", PERFORMANCE_URL_DEFAULT);
@@ -1096,8 +1230,8 @@ int main(int argc, const char **argv) {
         fprintf(stderr, "failed to load configuration\n");
         return EXIT_FAILURE;
     }
-    if (!cloudflare_config.enabled && !upnp_config.enabled && !connectivity_config.enabled && !performance_config.enabled) {
-        fprintf(stderr, "Cloudflare, UPnP, connectivity and performance are all disabled, nothing to do\n");
+    if (!cloudflare_config.enabled && !upnp_config.enabled && !connectivity_config.enabled && !provider_config.enabled && !performance_config.enabled) {
+        fprintf(stderr, "Cloudflare, UPnP, connectivity, provider and performance are all disabled, nothing to do\n");
         return EXIT_FAILURE;
     }
 

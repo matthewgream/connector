@@ -13,7 +13,7 @@ structure and config convention:
 
 ## What it does
 
-It runs up to four checks, three on independent timers and one at set times of day,
+It runs up to five checks, four on independent timers and one at set times of day,
 and emits an event for each:
 
 - **`connectivity`** — HTTP HEAD a URL and report success + latency.
@@ -21,6 +21,9 @@ and emits an event for each:
   local IGD/router (creates them if missing), so remote SSH/HTTP keeps working.
 - **`cloudflare`** — dynamic DNS: keep a Cloudflare DNS record pointed at the
   host's current public IP.
+- **`provider`** — who the internet comes through: the public IP, its reverse
+  name, and the network announcing it (prefix, AS number and holder), from
+  RIPEstat.
 - **`performance`** — bandwidth: download and upload speed against Cloudflare's
   speed test, with latency at rest and under load, at set times of day.
 
@@ -88,6 +91,8 @@ command-line flag. `--config <file>` selects the file (default `connmon.cfg`).
 | `cloudflare-dns-name` | | DNS record to update |
 | `cloudflare-zone-id` | | Cloudflare zone id |
 | `cloudflare-token` | | Cloudflare API token |
+| `provider-check-period` | *(off)* | provider lookup interval (s) |
+| `provider-url` | RIPEstat's prefix overview | lookup URL, the address appended |
 | `performance-check-times` | *(off)* | local times of day to run, e.g. `05:00,17:30` |
 | `performance-url` | `https://speed.cloudflare.com` | speed test server |
 | `performance-duration` | `10` | seconds each way (4–60) |
@@ -113,7 +118,12 @@ Publishes each event to **`<mqtt-topic-prefix>/<hostname>`**, retained (a subscr
 latest event, of whichever kind). Every message is a
 JSON object with `timestamp`, `hostname`, `event`, `success`, `message`, plus
 event-specific fields. `connectivity` carries `url`, and `http_code`,
-`latency_ms` and `bytes` on a response, or `error` without one. `performance`
+`latency_ms` and `bytes` on a response, or `error` without one. `cloudflare`
+carries `dns_name` (the whole name), `dns_ip` (where the record points after
+the check), `public_ip`, `modified` (unix s: when the record last changed,
+Cloudflare's time) and `updated` (true: this check changed it), and `error` on
+a failure. `provider` carries `ip`, `rdns` (if there is one), `prefix`, `asn`
+and `as_holder` (e.g. `SWIPNET - Tele2 Sverige AB`), or `error`. `performance`
 carries `url`, `colo` (the Cloudflare site), `latency_ms` and `jitter_ms` at
 rest, `download_mbps`, `latency_down_ms` (median during the download),
 `bytes_down`, the same for upload, and `error` on a failure; it is `success`
@@ -127,6 +137,13 @@ $ mosquitto_sub -t 'system/connect/#'
 { "timestamp":1761738938, "hostname":"bastu", "event":"connectivity", "success":true,
   "message":"connection to 'http://www.google.com' succeeded (HTTP 200, 151.497ms, 677 bytes)",
   "url":"http://www.google.com", "http_code":200, "latency_ms":151.497, "bytes":677 }
+{ "timestamp":1798373447, "hostname":"huuscon", "event":"cloudflare", "success":true,
+  "message":"IP valid at …", "dns_name":"myspecificname-service.example.com", "dns_ip":"…",
+  "modified":1797936815, "updated":false, "public_ip":"…" }
+{ "timestamp":1798373447, "hostname":"huuscon", "event":"provider", "success":true,
+  "message":"… (….bredband.tele2.se) in 83.176.0.0/12, AS1257 SWIPNET - Tele2 Sverige AB",
+  "ip":"…", "rdns":"….bredband.tele2.se", "prefix":"83.176.0.0/12", "asn":1257,
+  "as_holder":"SWIPNET - Tele2 Sverige AB" }
 { "timestamp":1796426451, "hostname":"workshop", "event":"performance", "success":true,
   "message":"download 236.8 Mbit/s (latency 17.8 ms), upload 235.9 Mbit/s (latency 17.4 ms), latency 10.3 ms (jitter 0.4 ms) at rest, via ARN, 250 MB",
   "url":"https://speed.cloudflare.com", "colo":"ARN", "latency_ms":10.3, "jitter_ms":0.4,
